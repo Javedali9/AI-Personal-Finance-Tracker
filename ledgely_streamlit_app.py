@@ -2177,7 +2177,14 @@ def _get_google_oidc_user() -> dict[str, str] | None:
         if u and getattr(u, "is_logged_in", False):
             email = str(getattr(u, "email", "") or getattr(u, "sub", "") or "google-user").strip().lower()
             name = str(getattr(u, "name", "") or email).strip()
-            return {"username": email, "display_name": name, "provider": "google"}
+            picture = str(getattr(u, "picture", "") or "").strip()
+            return {
+                "username": email,
+                "email": email,
+                "display_name": name,
+                "picture": picture,
+                "provider": "google",
+            }
     except Exception:
         return None
     return None
@@ -2190,17 +2197,7 @@ def render_auth_gate() -> None:
 
     if _has_google_oidc_config():
         if st.button("Continue with Google", type="primary", use_container_width=True):
-            try:
-                st.login()
-            except Exception as exc:
-                # Keep local/demo login available if Google auth dependencies
-                # or Streamlit Cloud OAuth configuration are missing.
-                st.error(
-                    "Google Sign-In is not configured correctly. "
-                    "Check the [auth] settings in Streamlit Cloud Secrets and "
-                    "ensure requirements.txt installs streamlit[auth]."
-                )
-                st.caption(f"Authentication setup detail: {type(exc).__name__}")
+            st.login()
     else:
         st.info(
             "To enable Google Sign-In locally in Streamlit 1.42+, add your Google OAuth credentials "
@@ -2287,6 +2284,25 @@ def main() -> None:
 
     with st.sidebar:
         st.title("Ledgely")
+
+        # Current signed-in user profile
+        st.markdown("### 👤 User Profile")
+        profile_picture = auth_user.get("picture", "")
+        if is_google_user and profile_picture:
+            st.image(profile_picture, width=72)
+        else:
+            initials = "".join(part[0] for part in display_name.split()[:2]).upper() or "U"
+            st.markdown(
+                f'<div style="width:64px;height:64px;border-radius:50%;background:#e8edf5;'
+                f'color:#26364a;display:flex;align-items:center;justify-content:center;'
+                f'font-size:24px;font-weight:700;margin:4px 0 10px 0">{initials}</div>',
+                unsafe_allow_html=True,
+            )
+        st.write(f"**{display_name}**")
+        st.caption(auth_user.get("email", username) if is_google_user else username)
+        st.caption("Signed in with Google" if is_google_user else ("Offline Demo" if is_demo_user else "Local Account"))
+        st.divider()
+
         nav = st.radio(
             "Navigation",
             options=[
