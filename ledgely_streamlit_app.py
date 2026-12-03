@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -39,7 +40,9 @@ from google.genai import types
 # ---------------------------------------------------------------------------
 
 DB_PATH = Path(__file__).resolve().parent / "ledgely_data.db"
-GEMINI_MODEL = "gemini-4-hydrogen"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+GEMINI_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+AI_RETRY_ATTEMPTS = 2
 DEFAULT_REFERENCE_DATE = date.today().isoformat()
 
 CURRENCY_META: dict[str, dict[str, Any]] = {
@@ -1355,16 +1358,46 @@ def generate_ai_advice_with_gemini(
         + json.dumps(summary)
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction="You are a pragmatic personal finance analyst. Return strict JSON.",
-            response_mime_type="application/json",
-            response_schema=schema,
-        ),
-    )
-    return json.loads((response.text or "{}").strip())
+    # Try the configured model first, then reliable fallback models. Transient
+    # overload/rate-limit/server errors are retried with short exponential backoff.
+    models_to_try = list(dict.fromkeys([GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]))
+    last_error: Exception | None = None
+
+    for model_name in models_to_try:
+        for attempt in range(AI_RETRY_ATTEMPTS + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction="You are a pragmatic personal finance analyst. Return strict JSON.",
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                    ),
+                )
+                result = json.loads((response.text or "{}").strip())
+                if not isinstance(result, dict) or not result:
+                    raise ValueError("Gemini returned an empty or invalid savings plan.")
+                return result
+            except Exception as exc:
+                last_error = exc
+                error_text = str(exc).lower()
+                transient = any(
+                    marker in error_text
+                    for marker in ("503", "unavailable", "high demand", "429", "rate limit", "500", "502", "504", "temporarily")
+                )
+                if transient and attempt < AI_RETRY_ATTEMPTS:
+                    time.sleep(1.5 * (2 ** attempt))
+                    continue
+                # Try the next model for overload, quota/rate-limit, or server errors.
+                if transient:
+                    break
+                raise
+
+    raise RuntimeError(
+        "Gemini AI is temporarily busy or unavailable across the available models. "
+        "Your previous saved plan is still available; please try again in a few minutes."
+    ) from last_error
 
 
 def ask_ai_advisor(
@@ -2077,7 +2110,14 @@ def render_advisor(
                     saved_report = report
                     st.success("AI financial plan updated.")
                 except Exception as exc:
-                    st.error(f"Could not generate AI plan: {exc}")
+                    # Keep the existing cached plan visible; avoid exposing raw API traces.
+                    st.warning(
+                        "AI could not refresh the plan right now because the model/API is busy or unavailable. "
+                        "Your previously saved plan is kept below. Please try again shortly."
+                    )
+                    if not saved_report:
+                        st.caption("If this is the first plan, wait a minute and retry. Check that GEMINI_API_KEY is set in Streamlit Secrets.")
+                    print(f"AI Savings Plan generation failed: {type(exc).__name__}: {exc}")
 
         if saved_report:
             st.markdown(f"### {saved_report.get('headline', '')}")
@@ -2177,14 +2217,7 @@ def _get_google_oidc_user() -> dict[str, str] | None:
         if u and getattr(u, "is_logged_in", False):
             email = str(getattr(u, "email", "") or getattr(u, "sub", "") or "google-user").strip().lower()
             name = str(getattr(u, "name", "") or email).strip()
-            picture = str(getattr(u, "picture", "") or "").strip()
-            return {
-                "username": email,
-                "email": email,
-                "display_name": name,
-                "picture": picture,
-                "provider": "google",
-            }
+            return {"username": email, "display_name": name, "provider": "google"}
     except Exception:
         return None
     return None
@@ -2284,25 +2317,6 @@ def main() -> None:
 
     with st.sidebar:
         st.title("Ledgely")
-
-        # Current signed-in user profile
-        st.markdown("### 👤 User Profile")
-        profile_picture = auth_user.get("picture", "")
-        if is_google_user and profile_picture:
-            st.image(profile_picture, width=72)
-        else:
-            initials = "".join(part[0] for part in display_name.split()[:2]).upper() or "U"
-            st.markdown(
-                f'<div style="width:64px;height:64px;border-radius:50%;background:#e8edf5;'
-                f'color:#26364a;display:flex;align-items:center;justify-content:center;'
-                f'font-size:24px;font-weight:700;margin:4px 0 10px 0">{initials}</div>',
-                unsafe_allow_html=True,
-            )
-        st.write(f"**{display_name}**")
-        st.caption(auth_user.get("email", username) if is_google_user else username)
-        st.caption("Signed in with Google" if is_google_user else ("Offline Demo" if is_demo_user else "Local Account"))
-        st.divider()
-
         nav = st.radio(
             "Navigation",
             options=[
