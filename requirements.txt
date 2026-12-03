@@ -1,3 +1,4 @@
-streamlit
+streamlit[auth]>=1.42.0
 pandas
 google-genai
+
