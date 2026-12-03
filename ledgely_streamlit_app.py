@@ -2190,7 +2190,17 @@ def render_auth_gate() -> None:
 
     if _has_google_oidc_config():
         if st.button("Continue with Google", type="primary", use_container_width=True):
-            st.login()
+            try:
+                st.login()
+            except Exception as exc:
+                # Keep local/demo login available if Google auth dependencies
+                # or Streamlit Cloud OAuth configuration are missing.
+                st.error(
+                    "Google Sign-In is not configured correctly. "
+                    "Check the [auth] settings in Streamlit Cloud Secrets and "
+                    "ensure requirements.txt installs streamlit[auth]."
+                )
+                st.caption(f"Authentication setup detail: {type(exc).__name__}")
     else:
         st.info(
             "To enable Google Sign-In locally in Streamlit 1.42+, add your Google OAuth credentials "
