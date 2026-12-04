@@ -1447,6 +1447,48 @@ def friendly_ai_error(exc: Exception | None) -> str:
     return "AI advisor could not respond right now. Check the Gemini API key, model access, and API quota, then retry."
 
 
+
+def local_sms_parse(messages: list[str], preferred_currency: str, reference_date: str) -> tuple[list[dict[str, Any]], int]:
+    """Quota-free conservative SMS transaction parser; user should review results."""
+    parsed = []
+    for i, msg in enumerate(messages[:30]):
+        text = msg.strip()
+        if not text or re.search(r'\b(OTP|one time password|login code|verification code)\b', text, re.I):
+            continue
+        nums = re.findall(r'(?:₹|Rs\.?|INR|USD|\$|EUR|GBP|£)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)', text, re.I)
+        if not nums:
+            continue
+        try: amount = float(nums[0].replace(',', ''))
+        except ValueError: continue
+        if amount <= 0: continue
+        income = bool(re.search(r'\b(credited|received|salary|refund|deposit)\b', text, re.I))
+        merchant_match = re.search(r'\b(?:to|at|from)\s+([A-Z][A-Z0-9 &*._-]{2,50})', text, re.I)
+        merchant = merchant_match.group(1).strip(' .-*') if merchant_match else 'SMS Transaction'
+        category = 'Salary & Income' if income else 'Shopping'
+        if re.search(r'food|zomato|swiggy|cafe|coffee|restaurant', text, re.I): category = 'Dining & Coffee'
+        elif re.search(r'grocer|vegetable|mart|bigbasket', text, re.I): category = 'Groceries'
+        elif re.search(r'fuel|petrol|uber|ola|metro|transport', text, re.I): category = 'Transport & Fuel'
+        elif re.search(r'electric|power|wifi|internet|bill|recharge', text, re.I): category = 'Utilities & Bills'
+        elif re.search(r' rent|housing', text, re.I): category = 'Housing & Rent'
+        elif re.search(r'netflix|spotify|subscription|prime', text, re.I): category = 'Subscriptions'
+        curr = preferred_currency
+        if re.search(r'\$|USD', text, re.I): curr = 'USD'
+        elif re.search(r'€|EUR', text, re.I): curr = 'EUR'
+        elif re.search(r'£|GBP', text, re.I): curr = 'GBP'
+        parsed.append({'id': f'local_sms_{uuid.uuid4().hex[:12]}', 'merchant': merchant[:80], 'amount': round(amount,2), 'currency': curr, 'type': 'income' if income else 'expense', 'category': category, 'paymentMethod': 'SMS (local parse)', 'date': reference_date, 'rawMessage': text, 'sender': 'BANK-SMS', 'isAvoidable': False, 'avoidableReason': '', 'confidence': 0.55, 'source': 'sms-local'})
+    return parsed, max(0, len(messages[:30]) - len(parsed))
+
+def local_savings_plan(summary: dict[str, Any], currency: str) -> dict[str, Any]:
+    income = float(summary.get('income', 0) or 0); expenses = float(summary.get('expenses', 0) or 0)
+    net = float(summary.get('netSavings', income-expenses) or 0); avoidable = float(summary.get('recoverableAvoidableTotal', 0) or 0)
+    spikes = summary.get('spikeAlerts', [])[:5]
+    return {'headline': 'Your data-based savings snapshot (offline fallback)', 'monthlyDiagnosis': f'Income: {format_currency(income,currency)}. Expenses: {format_currency(expenses,currency)}. Net savings: {format_currency(net,currency)}. This plan is calculated from your ledger locally because the Gemini API quota is unavailable.', 'spikeAlerts': [{'category': x.get('category',''), 'increaseAmount': float(x.get('deltaAmount',0) or 0), 'explanation': 'Spending increased compared with the previous month based on your records.', 'action': 'Review recent transactions in this category and set a weekly limit.'} for x in spikes], 'avoidableBreakdown': [{'title': x.get('merchant','Optional spending'), 'monthlyCost': float(x.get('amount',0) or 0), 'suggestion': 'Consider reducing or skipping this discretionary expense.'} for x in summary.get('topAvoidableItems',[])[:5]], 'recommendations': [{'title': 'Set aside savings first', 'estimatedMonthlySavings': max(0, net*0.1), 'priority': 'High', 'steps': 'Move a small fixed amount into savings immediately after receiving income.'}, {'title': 'Review optional purchases', 'estimatedMonthlySavings': max(0, avoidable*0.25), 'priority': 'Medium', 'steps': 'Try reducing flagged optional spending by 25% next month.'}]}
+
+def local_advisor_answer(question: str, summary: dict[str, Any], currency: str) -> str:
+    income=float(summary.get('income',0) or 0); expenses=float(summary.get('expenses',0) or 0); net=float(summary.get('netSavings',income-expenses) or 0); optional=float(summary.get('recoverableAvoidableTotal',0) or 0)
+    cats=summary.get('topCategories',[]); top=max(cats,key=lambda x:float(x.get('currentAmount',0) or 0),default={})
+    return (f'Local finance insight (Gemini quota unavailable): Your recorded income is {format_currency(income,currency)}, expenses are {format_currency(expenses,currency)}, and net savings are {format_currency(net,currency)}. ' + (f'The highest-spend category is {top.get("category","N/A")} at {format_currency(float(top.get("currentAmount",0) or 0),currency)}. ' if top else '') + f'Flagged optional spending totals {format_currency(optional,currency)}. Review the largest discretionary transactions and aim to reduce them gradually; this answer is based on your ledger data, not a live AI response.')
+
 # ---------------------------------------------------------------------------
 # UI Helpers & Views (Streamlit)
 # ---------------------------------------------------------------------------
@@ -2073,7 +2115,13 @@ def render_sms_sync(
                     else:
                         st.info("No payment transactions detected in those messages.")
                 except Exception as exc:
-                    st.error(f"AI SMS parsing failed: {exc}")
+                    parsed, ignored = local_sms_parse(lines, currency, DEFAULT_REFERENCE_DATE)
+                    if parsed:
+                        insert_transactions(username, parsed)
+                        st.success(f"Gemini unavailable (quota/service issue). Local rule-based parser saved {len(parsed)} transaction(s); please review amounts/categories because confidence is lower.")
+                        st.rerun()
+                    else:
+                        st.warning(friendly_ai_error(exc) + " Local parser could not confidently find any transaction. Please add entries manually or retry when quota resets.")
 
     st.divider()
     sms_logs = [t for t in transactions if t["source"] != "manual" and t["rawMessage"]]
@@ -2136,11 +2184,12 @@ def render_advisor(
                     st.success("AI financial plan updated.")
                 except Exception as exc:
                     # Keep the existing cached plan visible; avoid exposing raw API traces.
-                    st.warning(
-                        friendly_ai_error(exc) + " Your previously saved plan is kept below."
-                    )
                     if not saved_report:
-                        st.caption("If this is the first plan, wait a minute and retry. Check that GEMINI_API_KEY is set in Streamlit Secrets.")
+                        saved_report = local_savings_plan(summary_payload, currency)
+                        save_ai_report(username, current_month_key, currency, saved_report)
+                        st.info("Gemini quota/service unavailable. Generated a ledger-based offline savings snapshot and saved it; this is not a live AI report.")
+                    else:
+                        st.warning(friendly_ai_error(exc) + " Your previously saved plan is kept below.")
                     print(f"AI Savings Plan generation failed: {type(exc).__name__}: {exc}")
 
         if saved_report:
@@ -2225,8 +2274,8 @@ def render_advisor(
                     answer = ask_ai_advisor(question.strip(), summary_payload, currency)
                     st.success(answer)
                 except Exception as exc:
-                    st.warning(friendly_ai_error(exc))
-                    print(f"AI Advisor request failed: {type(exc).__name__}: {exc}")
+                    st.info(local_advisor_answer(question.strip(), summary_payload, currency))
+                    print(f"AI Advisor request failed; showed local ledger insight: {type(exc).__name__}: {exc}")
 
 
 def _has_google_oidc_config() -> bool:
