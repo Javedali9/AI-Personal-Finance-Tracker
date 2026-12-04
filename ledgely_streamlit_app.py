@@ -2115,13 +2115,25 @@ def render_sms_sync(
                     else:
                         st.info("No payment transactions detected in those messages.")
                 except Exception as exc:
+                    # Never expose the long raw Gemini 429/503 traceback in the UI.
+                    # Fall back to conservative local parsing so SMS import can still work
+                    # when the cloud AI quota is exhausted.
                     parsed, ignored = local_sms_parse(lines, currency, DEFAULT_REFERENCE_DATE)
                     if parsed:
                         insert_transactions(username, parsed)
-                        st.success(f"Gemini unavailable (quota/service issue). Local rule-based parser saved {len(parsed)} transaction(s); please review amounts/categories because confidence is lower.")
+                        st.session_state.sms_draft = ""
+                        st.success(
+                            f"Gemini AI is unavailable ({friendly_ai_error(exc)}). "
+                            f"Local parser saved {len(parsed)} transaction(s). "
+                            "Please review amounts and categories before relying on the entries."
+                        )
                         st.rerun()
                     else:
-                        st.warning(friendly_ai_error(exc) + " Local parser could not confidently find any transaction. Please add entries manually or retry when quota resets.")
+                        st.warning(
+                            f"{friendly_ai_error(exc)} "
+                            "The local parser could not detect a reliable transaction from this SMS. "
+                            "You can enter it manually, or retry after the Gemini quota resets."
+                        )
 
     st.divider()
     sms_logs = [t for t in transactions if t["source"] != "manual" and t["rawMessage"]]
