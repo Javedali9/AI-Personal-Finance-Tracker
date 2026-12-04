@@ -1408,18 +1408,43 @@ def ask_ai_advisor(
         f"Financial context ({preferred_currency}): {json.dumps(summary)}\n\n"
         f"User question: {question}"
     )
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=(
-                f"You are a concise, helpful personal finance advisor. All amounts are in {preferred_currency}. "
-                "Answer directly using exact figures from the ledger context in 3-5 clear sentences."
-            ),
-            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-        ),
-    )
-    return (response.text or "").strip()
+    last_error: Exception | None = None
+    for model_name in list(dict.fromkeys([GEMINI_MODEL, *GEMINI_FALLBACK_MODELS])):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        f"You are a concise, helpful personal finance advisor. All amounts are in {preferred_currency}. "
+                        "Answer directly using exact figures from the ledger context in 3-5 clear sentences."
+                    ),
+                    thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+                ),
+            )
+            answer = (response.text or "").strip()
+            if answer:
+                return answer
+        except Exception as exc:
+            last_error = exc
+            # Try another model only for service availability or quota/rate errors.
+            err = str(exc).lower()
+            if not any(x in err for x in ("429", "quota", "resource_exhausted", "rate limit", "503", "unavailable", "500", "502", "504")):
+                raise
+    raise RuntimeError(friendly_ai_error(last_error)) from last_error
+
+
+def friendly_ai_error(exc: Exception | None) -> str:
+    text = str(exc or "").lower()
+    if any(x in text for x in ("quota", "resource_exhausted", "429", "requests_per_day", "per day limit")):
+        return (
+            "Gemini API daily free-tier quota is exhausted (HTTP 429). This is an API quota limit, not an app bug. "
+            "Wait until the quota resets, check Google AI Studio / Google Cloud billing and quota for this API key, "
+            "or use a different Gemini API project/key with available quota. Your finance data and saved plan are unchanged."
+        )
+    if any(x in text for x in ("503", "unavailable", "high demand", "temporarily")):
+        return "Gemini is temporarily overloaded (HTTP 503). Try again later; your saved finance data is unchanged."
+    return "AI advisor could not respond right now. Check the Gemini API key, model access, and API quota, then retry."
 
 
 # ---------------------------------------------------------------------------
@@ -2112,8 +2137,7 @@ def render_advisor(
                 except Exception as exc:
                     # Keep the existing cached plan visible; avoid exposing raw API traces.
                     st.warning(
-                        "AI could not refresh the plan right now because the model/API is busy or unavailable. "
-                        "Your previously saved plan is kept below. Please try again shortly."
+                        friendly_ai_error(exc) + " Your previously saved plan is kept below."
                     )
                     if not saved_report:
                         st.caption("If this is the first plan, wait a minute and retry. Check that GEMINI_API_KEY is set in Streamlit Secrets.")
@@ -2201,7 +2225,8 @@ def render_advisor(
                     answer = ask_ai_advisor(question.strip(), summary_payload, currency)
                     st.success(answer)
                 except Exception as exc:
-                    st.error(f"Advisor request failed: {exc}")
+                    st.warning(friendly_ai_error(exc))
+                    print(f"AI Advisor request failed: {type(exc).__name__}: {exc}")
 
 
 def _has_google_oidc_config() -> bool:
